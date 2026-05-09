@@ -61,13 +61,15 @@ That's it. Right-click the desktop and click **Add Note**.
 
 | Action | Result |
 |--|--|
-| Right-click desktop → **Add Note** | New sticky note on the desktop |
+| Right-click desktop → **Add Note** | New sticky note appears under your cursor |
+| Click the title | Edit the note title (e.g. "Friday review", "Shopping") |
 | Type | Auto-saves 600 ms after you stop typing |
-| Drag header | Move the note anywhere |
+| Type a URL + Space/Enter | Becomes a clickable blue link — click opens in your browser |
+| Drag the header (outside the title) | Move the note anywhere |
 | Bottom-right grip | Resize |
 | **◐** button | Cycle through the 6 color themes |
-| **+** button | Spawn another note |
-| **✕** button | Delete (with confirmation) |
+| **+** button | Spawn another note next to your cursor |
+| **✕** button | Delete the note (one click, no confirmation) |
 | Tray icon (right-click) | New note · Show all · Quit |
 
 ## Markdown shortcuts
@@ -94,6 +96,14 @@ ClickNote understands Notion-style shortcuts as you type — the trigger charact
 | `/cancelled/` | ~~cancelled~~ *(strikethrough)* |
 
 The `/` shortcut is smart: it skips paths like `src/file.ts` and URLs like `https://example.com` so you can still type those normally.
+
+### Links
+
+Type or paste a URL (anything starting with `http://` or `https://`) and press **Space** or **Enter**. The URL turns blue and becomes a real hyperlink — one click opens it in your default browser. The link is preserved when you reload the note.
+
+### Editable title
+
+Each note has its own title in the header bar (it shows `Note` by default). Click it once to edit — type whatever the note is for: *Friday review*, *Shopping*, *Q4 ideas*. The title is saved with the note and persists between sessions, so you can tell your stickies apart at a glance.
 
 ## Color palette
 

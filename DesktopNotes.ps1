@@ -126,10 +126,61 @@ function Find-CharPointer {
     return $tp
 }
 
+function Invoke-Linkify {
+    param(
+        [System.Windows.Documents.TextPointer]$Start,
+        [System.Windows.Documents.TextPointer]$End,
+        [string]$Url
+    )
+    try { $uri = New-Object System.Uri($Url) } catch { return $false }
+
+    $rng = New-Object System.Windows.Documents.TextRange $Start, $End
+    $rng.Text = ''
+    $run = New-Object System.Windows.Documents.Run $Url
+    $hl = New-Object System.Windows.Documents.Hyperlink $run, $Start
+    $hl.NavigateUri = $uri
+    $hl.Foreground = (New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(37, 99, 235)))
+    $hl.TextDecorations = [System.Windows.TextDecorations]::Underline
+    $hl.Cursor = [System.Windows.Input.Cursors]::Hand
+    $hl.ToolTip = $Url
+    return $true
+}
+
 function Add-MarkdownShortcuts {
     param([System.Windows.Controls.RichTextBox]$rtb)
 
-    # Atalhos de inicio de linha (Space) + reset de heading no Enter
+    # Click direto em hyperlink abre no browser (sem precisar Ctrl)
+    $rtb.Add_PreviewMouseLeftButtonDown({
+        param($s, $e)
+        $pt = $e.GetPosition($s)
+        $tp = $s.GetPositionFromPoint($pt, $true)
+        if (-not $tp) { return }
+        $element = $tp.Parent
+        while ($element) {
+            if ($element -is [System.Windows.Documents.Hyperlink]) {
+                $uri = $element.NavigateUri
+                if ($uri) {
+                    try { Start-Process $uri.AbsoluteUri } catch {}
+                    $e.Handled = $true
+                }
+                return
+            }
+            if ($element -isnot [System.Windows.DependencyObject]) { return }
+            $element = [System.Windows.LogicalTreeHelper]::GetParent($element)
+        }
+    })
+
+    # Fallback caso o RequestNavigate seja disparado (ex: Ctrl+Click padrao do WPF)
+    $rtb.AddHandler(
+        [System.Windows.Documents.Hyperlink]::RequestNavigateEvent,
+        [System.Windows.Navigation.RequestNavigateEventHandler]{
+            param($sender, $e)
+            try { Start-Process $e.Uri.AbsoluteUri } catch {}
+            $e.Handled = $true
+        }
+    )
+
+    # Atalhos de inicio de linha (Space) + reset de heading no Enter + linkify
     $rtb.Add_PreviewKeyDown({
         param($s, $e)
         if ($e.Key -ne [System.Windows.Input.Key]::Space -and $e.Key -ne [System.Windows.Input.Key]::Return) { return }
@@ -150,6 +201,20 @@ function Add-MarkdownShortcuts {
                     }
                 }) | Out-Null
             }
+            # mesmo no Enter, tenta linkify a ultima palavra antes do caret
+            $rngEnt = New-Object System.Windows.Documents.TextRange $para.ContentStart, $cp
+            $textBeforeEnt = $rngEnt.Text
+            if ($textBeforeEnt -match '(?:^|\s)(https?://\S+)$') {
+                $rawUrl = $matches[1]
+                $cleanUrl = $rawUrl -replace '[.,;:!?\)\]\}]+$', ''
+                if ($cleanUrl.Length -gt 0) {
+                    $startIdx = $textBeforeEnt.Length - $rawUrl.Length
+                    $endIdx   = $startIdx + $cleanUrl.Length
+                    $tpS = Find-CharPointer $para.ContentStart $startIdx
+                    $tpE = Find-CharPointer $para.ContentStart $endIdx
+                    if ($tpS -and $tpE) { [void](Invoke-Linkify $tpS $tpE $cleanUrl) }
+                }
+            }
             return
         }
 
@@ -165,7 +230,22 @@ function Add-MarkdownShortcuts {
             '#'  { $action = 'h1' }
             '##' { $action = 'h2' }
         }
-        if (-not $action) { return }
+
+        if (-not $action) {
+            # Tenta linkify URL imediatamente antes do caret
+            if ($line -match '(?:^|\s)(https?://\S+)$') {
+                $rawUrl = $matches[1]
+                $cleanUrl = $rawUrl -replace '[.,;:!?\)\]\}]+$', ''
+                if ($cleanUrl.Length -gt 0) {
+                    $startIdx = $line.Length - $rawUrl.Length
+                    $endIdx   = $startIdx + $cleanUrl.Length
+                    $tpS = Find-CharPointer $para.ContentStart $startIdx
+                    $tpE = Find-CharPointer $para.ContentStart $endIdx
+                    if ($tpS -and $tpE) { [void](Invoke-Linkify $tpS $tpE $cleanUrl) }
+                }
+            }
+            return
+        }
 
         $e.Handled = $true
         $rng.Text = ''
@@ -286,6 +366,7 @@ function Save-AllNotes {
             $w = $entry.Window
             $list += [PSCustomObject]@{
                 id     = $id
+                title  = $entry.TitleBox.Text
                 text   = (Get-NoteXamlContent $entry.RichTextBox)
                 left   = [double]$w.Left
                 top    = [double]$w.Top
@@ -343,7 +424,15 @@ function Load-Notes {
             <ColumnDefinition Width="Auto"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <TextBlock Text="  Note" Foreground="#FFE5E7EB" FontWeight="SemiBold" Padding="6,0,0,0" VerticalAlignment="Center" FontSize="12" FontFamily="Segoe UI"/>
+          <TextBox Name="TitleBox" Grid.Column="0"
+                   Text="Note"
+                   Foreground="#FFE5E7EB" Background="Transparent" CaretBrush="#FFE5E7EB" SelectionBrush="#FF6B7280"
+                   BorderThickness="0" Padding="6,0,2,0"
+                   VerticalAlignment="Center" HorizontalAlignment="Left"
+                   FontWeight="SemiBold" FontSize="12" FontFamily="Segoe UI"
+                   MaxWidth="180" MinWidth="40"
+                   AcceptsReturn="False" AcceptsTab="False"
+                   Cursor="IBeam" ToolTip="Click para editar o titulo"/>
           <Button Name="BtnColor" Grid.Column="1" Width="26" Height="26" Margin="0,2" Content="◐" Background="Transparent" BorderThickness="0" FontWeight="Bold" Foreground="#FFE5E7EB" Cursor="Hand" ToolTip="Trocar cor"/>
           <Button Name="BtnAdd"   Grid.Column="2" Width="26" Height="26" Margin="0,2" Content="+" Background="Transparent" BorderThickness="0" FontWeight="Bold" Foreground="#FFE5E7EB" FontSize="14" Cursor="Hand" ToolTip="Nova anotacao"/>
           <Button Name="BtnClose" Grid.Column="3" Width="26" Height="26" Margin="0,2,4,0" Content="✕" Background="Transparent" BorderThickness="0" Foreground="#FFE5E7EB" FontWeight="Bold" Cursor="Hand" ToolTip="Apagar anotacao"/>
@@ -378,6 +467,7 @@ function New-NoteWindow {
     param(
         [string]$Id    = ([guid]::NewGuid().ToString()),
         [string]$Text  = '',
+        [string]$Title = 'Note',
         $Left  = $null,
         $Top   = $null,
         $Width = $null,
@@ -441,13 +531,15 @@ function New-NoteWindow {
         $window.Top  = $top
     }
 
-    $outer    = $window.FindName('OuterBorder')
-    $header   = $window.FindName('Header')
-    $rtb      = $window.FindName('RtbNote')
-    $btnClose = $window.FindName('BtnClose')
-    $btnAdd   = $window.FindName('BtnAdd')
-    $btnColor = $window.FindName('BtnColor')
+    $outer     = $window.FindName('OuterBorder')
+    $header    = $window.FindName('Header')
+    $titleBox  = $window.FindName('TitleBox')
+    $rtb       = $window.FindName('RtbNote')
+    $btnClose  = $window.FindName('BtnClose')
+    $btnAdd    = $window.FindName('BtnAdd')
+    $btnColor  = $window.FindName('BtnColor')
 
+    if ($Title) { $titleBox.Text = $Title } else { $titleBox.Text = 'Note' }
     Set-NoteContent $rtb $Text
     Add-MarkdownShortcuts $rtb
 
@@ -459,6 +551,7 @@ function New-NoteWindow {
     $entry = [pscustomobject]@{
         Window      = $window
         RichTextBox = $rtb
+        TitleBox    = $titleBox
         Color       = $Colors[$idx].Bg
         SaveTimer   = $null
     }
@@ -474,13 +567,18 @@ function New-NoteWindow {
     })
     $entry.SaveTimer = $saveTimer
 
-    # arrastar pela header
+    # arrastar pela header (mas nao quando clicar no TextBox de titulo)
     $header.Add_MouseLeftButtonDown({
         param($s, $e)
+        if ($e.OriginalSource -is [System.Windows.Controls.TextBox]) { return }
         try { $window.DragMove() } catch {}
     }.GetNewClosure())
 
     $rtb.Add_TextChanged({
+        $saveTimer.Stop(); $saveTimer.Start()
+    }.GetNewClosure())
+
+    $titleBox.Add_TextChanged({
         $saveTimer.Stop(); $saveTimer.Start()
     }.GetNewClosure())
 
@@ -520,7 +618,9 @@ function New-NoteWindow {
 $saved = Load-Notes
 foreach ($n in $saved) {
     try {
-        $w = New-NoteWindow -Id $n.id -Text $n.text -Left $n.left -Top $n.top -Width $n.width -Height $n.height -Color $n.color
+        $titleVal = $n.title
+        if (-not $titleVal) { $titleVal = 'Note' }
+        $w = New-NoteWindow -Id $n.id -Title $titleVal -Text $n.text -Left $n.left -Top $n.top -Width $n.width -Height $n.height -Color $n.color
         $w.Show()
     } catch {}
 }
