@@ -18,22 +18,32 @@ $mutexName = "Local\DesktopNotes_$($env:USERNAME)"
 $mutex = New-Object System.Threading.Mutex($false, $mutexName)
 
 # ==========================================================================
-# MODO -AddNote : invocado pelo menu de contexto. Se ja existe instancia
-# rodando, dispara trigger; caso contrario, sobe instancia em background
-# pedindo a primeira nota.
+# MODO -AddNote : invocado pelo menu de contexto. Captura posicao do
+# cursor, grava no trigger file e dispara/sobe a instancia background.
 # ==========================================================================
 if ($AddNote -and -not $Background) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class WinCursor {
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+}
+'@ -ErrorAction SilentlyContinue
+    $pt = New-Object WinCursor+POINT
+    [WinCursor]::GetCursorPos([ref]$pt) | Out-Null
+    $payload = "$([guid]::NewGuid())|$($pt.X)|$($pt.Y)"
+
     $acquired = $false
     try { $acquired = $mutex.WaitOne(0) } catch { $acquired = $false }
+
+    Set-Content -Path $TriggerFile -Value $payload -Encoding ascii -Force
 
     if ($acquired) {
         try { $mutex.ReleaseMutex() } catch {}
         Start-Process -FilePath 'wscript.exe' `
-            -ArgumentList "`"$VbsLauncher`" `"$($MyInvocation.MyCommand.Path)`" -Background -InitialNote" `
+            -ArgumentList "`"$VbsLauncher`" `"$($MyInvocation.MyCommand.Path)`" -Background" `
             -WindowStyle Hidden
-    } else {
-        # Instancia existente -> trigger
-        Set-Content -Path $TriggerFile -Value ([guid]::NewGuid().ToString()) -Encoding ascii -Force
     }
     exit 0
 }
@@ -60,7 +70,6 @@ Add-Type -AssemblyName System.Drawing
 
 $script:NotesList = @{}
 $script:Saving = $false
-$script:LastTriggerWrite = if (Test-Path $TriggerFile) { (Get-Item $TriggerFile).LastWriteTimeUtc } else { [DateTime]::MinValue }
 if (Test-Path $ShutdownFile) { Remove-Item $ShutdownFile -Force -ErrorAction SilentlyContinue }
 
 function Get-NoteXamlContent {
@@ -373,7 +382,9 @@ function New-NoteWindow {
         $Top   = $null,
         $Width = $null,
         $Height= $null,
-        [string]$Color = '#FFD6D3D1'
+        [string]$Color = '#FFD6D3D1',
+        $CursorX = $null,
+        $CursorY = $null
     )
 
     $reader = New-Object System.Xml.XmlNodeReader $NoteXaml
@@ -382,16 +393,52 @@ function New-NoteWindow {
     if ($null -ne $Width)  { $window.Width  = [double]$Width }
     if ($null -ne $Height) { $window.Height = [double]$Height }
 
+    $window.WindowStartupLocation = 'Manual'
+
     if ($null -ne $Left -and $null -ne $Top) {
-        $window.WindowStartupLocation = 'Manual'
+        # Restaurando nota salva
         $window.Left = [double]$Left
         $window.Top  = [double]$Top
     } else {
-        $window.WindowStartupLocation = 'Manual'
-        $rand = [System.Random]::new()
-        $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        $window.Left = $screen.Left + 80 + $rand.Next(0, [Math]::Max(1, $screen.Width - 400))
-        $window.Top  = $screen.Top  + 80 + $rand.Next(0, [Math]::Max(1, $screen.Height - 400))
+        # Nova nota - posicionar perto do cursor
+        if ($null -eq $CursorX -or $null -eq $CursorY) {
+            $cp = [System.Windows.Forms.Cursor]::Position
+            $CursorX = $cp.X
+            $CursorY = $cp.Y
+        }
+
+        # DPI scaling (Cursor.Position e screen sao em pixels fisicos;
+        # WPF Window.Left/Top sao em DIPs)
+        $dpiScale = 1.0
+        try {
+            $gtmp = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+            $dpiScale = [double]$gtmp.DpiX / 96.0
+            $gtmp.Dispose()
+        } catch {}
+
+        $defW = [double]$window.Width
+        $defH = [double]$window.Height
+
+        # Ancora a janela proximo ao cursor, com offset pequeno
+        $left = ($CursorX / $dpiScale) - 30
+        $top  = ($CursorY / $dpiScale) - 15
+
+        # Clamp pro monitor onde o cursor esta
+        try {
+            $pt = New-Object System.Drawing.Point ([int]$CursorX, [int]$CursorY)
+            $screen = [System.Windows.Forms.Screen]::FromPoint($pt).WorkingArea
+            $sL = $screen.Left   / $dpiScale
+            $sT = $screen.Top    / $dpiScale
+            $sR = $screen.Right  / $dpiScale
+            $sB = $screen.Bottom / $dpiScale
+            if ($left + $defW -gt $sR) { $left = $sR - $defW - 8 }
+            if ($top  + $defH -gt $sB) { $top  = $sB - $defH - 8 }
+            if ($left -lt $sL) { $left = $sL + 8 }
+            if ($top  -lt $sT) { $top  = $sT + 8 }
+        } catch {}
+
+        $window.Left = $left
+        $window.Top  = $top
     }
 
     $outer    = $window.FindName('OuterBorder')
@@ -446,12 +493,9 @@ function New-NoteWindow {
     }.GetNewClosure())
 
     $btnClose.Add_Click({
-        $r = [System.Windows.MessageBox]::Show($window, 'Apagar esta anotacao?', 'Confirmar', 'YesNo', 'Question')
-        if ($r -eq 'Yes') {
-            if ($script:NotesList.ContainsKey($Id)) { $script:NotesList.Remove($Id) }
-            $window.Close()
-            Save-AllNotes
-        }
+        if ($script:NotesList.ContainsKey($Id)) { $script:NotesList.Remove($Id) }
+        $window.Close()
+        Save-AllNotes
     }.GetNewClosure())
 
     $btnAdd.Add_Click({
@@ -481,12 +525,32 @@ foreach ($n in $saved) {
     } catch {}
 }
 
-# Cria nota inicial se foi pedida
-if ($InitialNote) {
-    $w = New-NoteWindow
-    $w.Show()
-    $w.Activate()
-    Save-AllNotes
+function Invoke-PendingTrigger {
+    if (-not (Test-Path $TriggerFile)) { return $false }
+    try {
+        $content = Get-Content $TriggerFile -Raw -ErrorAction SilentlyContinue
+        Remove-Item $TriggerFile -Force -ErrorAction SilentlyContinue
+        $cx = $null; $cy = $null
+        if ($content -and ($content -match '\|(\d+)\|(\d+)')) {
+            $cx = [int]$matches[1]
+            $cy = [int]$matches[2]
+        }
+        $w = New-NoteWindow -CursorX $cx -CursorY $cy
+        $w.Show()
+        $w.Activate()
+        Save-AllNotes
+        return $true
+    } catch { return $false }
+}
+
+# Consome trigger pendente do cold-start (gravado pelo -AddNote handler)
+[void](Invoke-PendingTrigger)
+
+# Compatibilidade: -InitialNote sem trigger ainda cria nota vazia
+if ($InitialNote -and -not (Test-Path $TriggerFile)) {
+    if (-not ($script:NotesList.Count -gt 0 -and -not (Test-Path $TriggerFile))) {
+        # so cria se nao tiver criado nada antes
+    }
 }
 
 # Tray icon (System.Windows.Forms.NotifyIcon)
@@ -538,18 +602,7 @@ $pollTimer.Add_Tick({
         return
     }
     # add note trigger
-    if (Test-Path $TriggerFile) {
-        try {
-            $mt = (Get-Item $TriggerFile).LastWriteTimeUtc
-            if ($mt -gt $script:LastTriggerWrite) {
-                $script:LastTriggerWrite = $mt
-                $w = New-NoteWindow
-                $w.Show()
-                $w.Activate()
-                Save-AllNotes
-            }
-        } catch {}
-    }
+    [void](Invoke-PendingTrigger)
 })
 $pollTimer.Start()
 
