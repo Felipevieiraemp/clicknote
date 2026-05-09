@@ -1,0 +1,26 @@
+# Local preview / test artifacts
+preview-*.png
+*.bak
+*.tmp
+
+# Windows
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+ehthumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# PowerShell ISE / VS code transient
+*.psproj
+*.psd1.bak
+
+# User runtime data (should never be in repo anyway)
+notes.json
+.trigger
+.shutdown
