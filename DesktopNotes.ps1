@@ -63,6 +63,209 @@ $script:Saving = $false
 $script:LastTriggerWrite = if (Test-Path $TriggerFile) { (Get-Item $TriggerFile).LastWriteTimeUtc } else { [DateTime]::MinValue }
 if (Test-Path $ShutdownFile) { Remove-Item $ShutdownFile -Force -ErrorAction SilentlyContinue }
 
+function Get-NoteXamlContent {
+    param($rtb)
+    try { return [System.Windows.Markup.XamlWriter]::Save($rtb.Document) } catch { return '' }
+}
+
+function Set-NoteContent {
+    param($rtb, [string]$content)
+    if (-not $content) {
+        $doc = New-Object System.Windows.Documents.FlowDocument
+        $doc.Blocks.Add((New-Object System.Windows.Documents.Paragraph))
+        $doc.PagePadding = New-Object System.Windows.Thickness 8,6,8,6
+        $doc.LineHeight = 1
+        $rtb.Document = $doc
+        return
+    }
+    $trimmed = $content.TrimStart()
+    if ($trimmed.StartsWith('<')) {
+        try {
+            $sr = New-Object System.IO.StringReader $content
+            $xr = [System.Xml.XmlReader]::Create($sr)
+            $doc = [System.Windows.Markup.XamlReader]::Load($xr)
+            $rtb.Document = $doc
+            $rtb.Document.PagePadding = New-Object System.Windows.Thickness 8,6,8,6
+            return
+        } catch { }
+    }
+    # Fallback: texto plano (notas antigas)
+    $doc = New-Object System.Windows.Documents.FlowDocument
+    $doc.PagePadding = New-Object System.Windows.Thickness 8,6,8,6
+    $doc.LineHeight = 1
+    foreach ($ln in ($content -split "`r?`n")) {
+        $p = New-Object System.Windows.Documents.Paragraph
+        if ($ln) { $p.Inlines.Add((New-Object System.Windows.Documents.Run $ln)) }
+        $doc.Blocks.Add($p)
+    }
+    $rtb.Document = $doc
+}
+
+function Find-CharPointer {
+    param([System.Windows.Documents.TextPointer]$Start, [int]$Offset)
+    if ($Offset -le 0) { return $Start }
+    $tp = $Start
+    $rem = $Offset
+    while ($rem -gt 0 -and $tp) {
+        $ctx = $tp.GetPointerContext([System.Windows.Documents.LogicalDirection]::Forward)
+        if ($ctx -eq [System.Windows.Documents.TextPointerContext]::None) { break }
+        $next = $tp.GetPositionAtOffset(1, [System.Windows.Documents.LogicalDirection]::Forward)
+        if (-not $next) { break }
+        if ($ctx -eq [System.Windows.Documents.TextPointerContext]::Text) { $rem-- }
+        $tp = $next
+    }
+    return $tp
+}
+
+function Add-MarkdownShortcuts {
+    param([System.Windows.Controls.RichTextBox]$rtb)
+
+    # Atalhos de inicio de linha (Space) + reset de heading no Enter
+    $rtb.Add_PreviewKeyDown({
+        param($s, $e)
+        if ($e.Key -ne [System.Windows.Input.Key]::Space -and $e.Key -ne [System.Windows.Input.Key]::Return) { return }
+
+        $cp = $s.CaretPosition
+        $para = $cp.Paragraph
+        if (-not $para) { return }
+
+        # Reset heading no Enter
+        if ($e.Key -eq [System.Windows.Input.Key]::Return) {
+            if ($para.FontSize -gt 14.5) {
+                $oldPara = $para
+                $s.Dispatcher.BeginInvoke([Action]{
+                    $np = $s.CaretPosition.Paragraph
+                    if ($np -and -not [object]::ReferenceEquals($np, $oldPara)) {
+                        $np.FontSize = 14
+                        $np.FontWeight = [System.Windows.FontWeights]::Normal
+                    }
+                }) | Out-Null
+            }
+            return
+        }
+
+        $rng = New-Object System.Windows.Documents.TextRange $para.ContentStart, $cp
+        $line = $rng.Text
+
+        $action = $null
+        switch ($line) {
+            '-'  { $action = 'bullet' }
+            '*'  { $action = 'bullet' }
+            '1.' { $action = 'number' }
+            '[]' { $action = 'check' }
+            '#'  { $action = 'h1' }
+            '##' { $action = 'h2' }
+        }
+        if (-not $action) { return }
+
+        $e.Handled = $true
+        $rng.Text = ''
+
+        switch ($action) {
+            'bullet' { [System.Windows.Documents.EditingCommands]::ToggleBullets.Execute($null, $s) }
+            'number' { [System.Windows.Documents.EditingCommands]::ToggleNumbering.Execute($null, $s) }
+            'check'  {
+                $np = $s.CaretPosition.Paragraph
+                if ($np) {
+                    $run = New-Object System.Windows.Documents.Run ([char]0x2610 + ' ')
+                    if ($np.Inlines.Count -gt 0) {
+                        $np.Inlines.InsertBefore($np.Inlines.FirstInline, $run)
+                    } else {
+                        $np.Inlines.Add($run)
+                    }
+                    $s.CaretPosition = $np.ContentEnd
+                }
+            }
+            'h1' {
+                $cur = $s.CaretPosition.Paragraph
+                if ($cur) {
+                    $cur.FontSize = 17
+                    $cur.FontWeight = [System.Windows.FontWeights]::SemiBold
+                }
+            }
+            'h2' {
+                $cur = $s.CaretPosition.Paragraph
+                if ($cur) {
+                    $cur.FontSize = 15
+                    $cur.FontWeight = [System.Windows.FontWeights]::SemiBold
+                }
+            }
+        }
+    })
+
+    # Inline pairs: !texto! -> bold, /texto/ -> strike
+    $rtb.Add_PreviewTextInput({
+        param($s, $e)
+        $marker = $e.Text
+        if ($marker -ne '!' -and $marker -ne '/') { return }
+
+        $cp = $s.CaretPosition
+        $para = $cp.Paragraph
+        if (-not $para) { return }
+
+        $caretRng = New-Object System.Windows.Documents.TextRange $para.ContentStart, $cp
+        $textBefore = $caretRng.Text
+        $lastIdx = $textBefore.LastIndexOf($marker)
+        if ($lastIdx -lt 0) { return }
+        $between = $textBefore.Substring($lastIdx + 1)
+        if ($between.Length -eq 0 -or $between.Trim() -eq '') { return }
+
+        if ($marker -eq '/') {
+            if ($between -match '[\s/]') { return }
+            if ($lastIdx -gt 0) {
+                $prev = $textBefore[$lastIdx - 1]
+                if ($prev -match '[a-zA-Z0-9:.]') { return }
+            }
+        }
+
+        $tpOpen      = Find-CharPointer $para.ContentStart $lastIdx
+        $tpAfterOpen = Find-CharPointer $para.ContentStart ($lastIdx + 1)
+        if (-not $tpOpen -or -not $tpAfterOpen) { return }
+
+        $e.Handled = $true
+
+        $openRng = New-Object System.Windows.Documents.TextRange $tpOpen, $tpAfterOpen
+        $openRng.Text = ''
+
+        $newCp = $s.CaretPosition
+        $innerRng = New-Object System.Windows.Documents.TextRange $tpOpen, $newCp
+
+        if ($marker -eq '!') {
+            $innerRng.ApplyPropertyValue([System.Windows.Documents.TextElement]::FontWeightProperty, [System.Windows.FontWeights]::Bold)
+            $s.Selection.Select($newCp, $newCp)
+            $s.Selection.ApplyPropertyValue([System.Windows.Documents.TextElement]::FontWeightProperty, [System.Windows.FontWeights]::Normal)
+        } else {
+            $deco = New-Object System.Windows.TextDecorationCollection
+            $deco.Add([System.Windows.TextDecorations]::Strikethrough[0])
+            $innerRng.ApplyPropertyValue([System.Windows.Documents.Inline]::TextDecorationsProperty, $deco)
+            $s.Selection.Select($newCp, $newCp)
+            $s.Selection.ApplyPropertyValue([System.Windows.Documents.Inline]::TextDecorationsProperty, $null)
+        }
+    })
+
+    # Click em ☐/☑ alterna o estado
+    $rtb.Add_PreviewMouseLeftButtonUp({
+        param($s, $e)
+        $pt = $e.GetPosition($s)
+        $tp = $s.GetPositionFromPoint($pt, $true)
+        if (-not $tp) { return }
+        foreach ($dir in @([System.Windows.Documents.LogicalDirection]::Forward, [System.Windows.Documents.LogicalDirection]::Backward)) {
+            $other = $tp.GetPositionAtOffset(1, $dir)
+            if (-not $other) { continue }
+            $r = if ($dir -eq [System.Windows.Documents.LogicalDirection]::Forward) {
+                New-Object System.Windows.Documents.TextRange $tp, $other
+            } else {
+                $back = $tp.GetPositionAtOffset(-1, [System.Windows.Documents.LogicalDirection]::Backward)
+                if (-not $back) { continue }
+                New-Object System.Windows.Documents.TextRange $back, $tp
+            }
+            $ch = $r.Text
+            if ($ch -eq [char]0x2610) { $r.Text = [string][char]0x2611; $e.Handled = $true; return }
+            if ($ch -eq [char]0x2611) { $r.Text = [string][char]0x2610; $e.Handled = $true; return }
+        }
+    })
+}
+
 function Save-AllNotes {
     if ($script:Saving) { return }
     $script:Saving = $true
@@ -74,7 +277,7 @@ function Save-AllNotes {
             $w = $entry.Window
             $list += [PSCustomObject]@{
                 id     = $id
-                text   = $entry.TextBox.Text
+                text   = (Get-NoteXamlContent $entry.RichTextBox)
                 left   = [double]$w.Left
                 top    = [double]$w.Top
                 width  = [double]$w.Width
@@ -137,9 +340,10 @@ function Load-Notes {
           <Button Name="BtnClose" Grid.Column="3" Width="26" Height="26" Margin="0,2,4,0" Content="✕" Background="Transparent" BorderThickness="0" Foreground="#FFE5E7EB" FontWeight="Bold" Cursor="Hand" ToolTip="Apagar anotacao"/>
         </Grid>
       </Border>
-      <TextBox Name="TxtNote" Grid.Row="1" Background="Transparent" BorderThickness="0"
-               TextWrapping="Wrap" AcceptsReturn="True" Padding="10" FontSize="14"
-               VerticalScrollBarVisibility="Auto" FontFamily="Segoe UI" Foreground="#FF1F2937"/>
+      <RichTextBox Name="RtbNote" Grid.Row="1" Background="Transparent" BorderThickness="0"
+                   Padding="0" FontSize="14" FontFamily="Segoe UI" Foreground="#FF1F2937"
+                   VerticalScrollBarVisibility="Auto" AcceptsReturn="True" AcceptsTab="True"
+                   IsDocumentEnabled="True"/>
     </Grid>
   </Border>
 </Window>
@@ -192,12 +396,13 @@ function New-NoteWindow {
 
     $outer    = $window.FindName('OuterBorder')
     $header   = $window.FindName('Header')
-    $txt      = $window.FindName('TxtNote')
+    $rtb      = $window.FindName('RtbNote')
     $btnClose = $window.FindName('BtnClose')
     $btnAdd   = $window.FindName('BtnAdd')
     $btnColor = $window.FindName('BtnColor')
 
-    $txt.Text = $Text
+    Set-NoteContent $rtb $Text
+    Add-MarkdownShortcuts $rtb
 
     # aplicar cor
     $idx = Find-ColorIndex $Color
@@ -205,10 +410,10 @@ function New-NoteWindow {
     $header.Background = (New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($Colors[$idx].Header)))
 
     $entry = [pscustomobject]@{
-        Window   = $window
-        TextBox  = $txt
-        Color    = $Colors[$idx].Bg
-        SaveTimer= $null
+        Window      = $window
+        RichTextBox = $rtb
+        Color       = $Colors[$idx].Bg
+        SaveTimer   = $null
     }
     $script:NotesList[$Id] = $entry
 
@@ -228,7 +433,7 @@ function New-NoteWindow {
         try { $window.DragMove() } catch {}
     }.GetNewClosure())
 
-    $txt.Add_TextChanged({
+    $rtb.Add_TextChanged({
         $saveTimer.Stop(); $saveTimer.Start()
     }.GetNewClosure())
 

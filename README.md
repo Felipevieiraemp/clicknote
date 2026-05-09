@@ -70,6 +70,31 @@ That's it. Right-click the desktop and click **Add Note**.
 | **✕** button | Delete (with confirmation) |
 | Tray icon (right-click) | New note · Show all · Quit |
 
+## Markdown shortcuts
+
+ClickNote understands Notion-style shortcuts as you type — the trigger characters disappear and the formatting takes their place.
+
+### Block-level (type at the start of a line, then press **Space**)
+
+| Type | You get |
+|--|--|
+| `- ` &nbsp;or&nbsp; `* ` | • Bullet list |
+| `1. ` | 1. Numbered list |
+| `[] ` | ☐ Checklist (click the box to toggle ☑) |
+| `# ` | **Heading 1** (large, semi-bold) |
+| `## ` | **Heading 2** (medium, semi-bold) |
+
+> Press **Enter** inside a heading to drop back to normal text on the next line.
+
+### Inline (type the closing marker to apply)
+
+| Type | You get |
+|--|--|
+| `!important!` | **important** *(bold)* |
+| `/cancelled/` | ~~cancelled~~ *(strikethrough)* |
+
+The `/` shortcut is smart: it skips paths like `src/file.ts` and URLs like `https://example.com` so you can still type those normally.
+
 ## Color palette
 
 The default theme is a warm **taupe** — quiet, executive, low-distraction. Tap the **◐** button on any note to cycle:
