@@ -68,6 +68,16 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# Application precisa existir ANTES de qualquer Window ser criada via XamlReader.Load,
+# senao o WPF cria um Application implicito com ShutdownMode=OnLastWindowClose,
+# o que faz com que fechar a primeira nota mate o app inteiro (e todas as outras notas).
+if (-not [System.Windows.Application]::Current) {
+    $script:App = New-Object System.Windows.Application
+} else {
+    $script:App = [System.Windows.Application]::Current
+}
+$script:App.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
+
 $script:NotesList = @{}
 $script:Saving = $false
 if (Test-Path $ShutdownFile) { Remove-Item $ShutdownFile -Force -ErrorAction SilentlyContinue }
@@ -567,10 +577,20 @@ function New-NoteWindow {
     })
     $entry.SaveTimer = $saveTimer
 
-    # arrastar pela header (mas nao quando clicar no TextBox de titulo)
+    # arrastar pela header (mas nao quando clicar no TextBox de titulo
+    # ou nos botoes do header - DragMove() entra em loop de mensagens Win32 e
+    # ABSORVE o WM_LBUTTONUP, impedindo o evento Click dos botoes de disparar)
     $header.Add_MouseLeftButtonDown({
         param($s, $e)
         if ($e.OriginalSource -is [System.Windows.Controls.TextBox]) { return }
+        if ($e.OriginalSource -is [System.Windows.Controls.Primitives.ButtonBase]) { return }
+        # Tambem cobre clicks no Content ou outros children dos botoes
+        $src = $e.OriginalSource
+        while ($src -and $src -isnot [System.Windows.Controls.Primitives.ButtonBase]) {
+            if ($src -isnot [System.Windows.DependencyObject]) { break }
+            $src = [System.Windows.Media.VisualTreeHelper]::GetParent($src)
+        }
+        if ($src -is [System.Windows.Controls.Primitives.ButtonBase]) { return }
         try { $window.DragMove() } catch {}
     }.GetNewClosure())
 
@@ -590,10 +610,18 @@ function New-NoteWindow {
         $saveTimer.Stop(); $saveTimer.Start()
     }.GetNewClosure())
 
+    # Captura explicita de variaveis (mais robusto que depender so do GetNewClosure
+    # com defaults dinamicos em PS 5.1)
+    $thisId     = $Id
+    $thisWindow = $window
+    $thisEntry  = $entry
     $btnClose.Add_Click({
-        if ($script:NotesList.ContainsKey($Id)) { $script:NotesList.Remove($Id) }
-        $window.Close()
-        Save-AllNotes
+        try { $thisEntry.SaveTimer.Stop() } catch {}
+        try {
+            if ($script:NotesList.ContainsKey($thisId)) { [void]$script:NotesList.Remove($thisId) }
+        } catch {}
+        try { $thisWindow.Close() } catch {}
+        try { Save-AllNotes } catch {}
     }.GetNewClosure())
 
     $btnAdd.Add_Click({
@@ -712,9 +740,20 @@ $pollTimer.Start()
     [System.Windows.Application]::Current.Shutdown()
 })
 
-$app = New-Object System.Windows.Application
-$app.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
-[void]$app.Run()
+# Captura unhandled exceptions do dispatcher: loga em arquivo e marca handled
+# pra nao matar o app (importante: sem isso, qualquer bug em handler de
+# evento derrubaria o app inteiro - resultando em "fechar uma fecha todas").
+$script:App.add_DispatcherUnhandledException({
+    param($s, $e)
+    try {
+        $errLog = Join-Path $NotesDir 'error.log'
+        $line = "[$(Get-Date -f 'yyyy-MM-dd HH:mm:ss.fff')] $($e.Exception.GetType().FullName): $($e.Exception.Message)`r`n$($e.Exception.StackTrace)`r`n"
+        [System.IO.File]::AppendAllText($errLog, $line)
+    } catch {}
+    $e.Handled = $true
+})
+
+[void]$script:App.Run()
 
 try { $tray.Visible = $false; $tray.Dispose() } catch {}
 try { $mutex.ReleaseMutex() } catch {}
